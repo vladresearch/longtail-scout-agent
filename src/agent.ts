@@ -3,12 +3,17 @@
  *
  * One cycle:
  *  1. Load wallet + vault keypairs, SOL balance, SOL/USD price (CoinGecko).
- *  2. Portfolio value = SOL balance in USD + open positions at entry value.
- *  3. Kill-switch: if the day's loss exceeds DAILY_LOSS_LIMIT_PCT, halt
- *     the cycle, log HALT, do nothing else.
- *  4. Stop-loss check on every open position at the live CoinGecko price.
+ *  2. Portfolio value = SOL balance in USD + open positions marked to
+ *     market at live CoinGecko prices (entry value only as a fallback
+ *     when a live price is unavailable for a position).
+ *  3. Stop-loss check on every open position at the live CoinGecko price.
  *     A triggered stop-loss sells immediately (devnet settlement or
- *     Jupiter on mainnet) and logs SELL_STOPLOSS.
+ *     Jupiter on mainnet) and logs SELL_STOPLOSS. A failed sell leaves
+ *     the position OPEN so it is retried next cycle — it is never marked
+ *     closed on an error. A missing live price logs a SKIP per position
+ *     and pauses new buys while exits are blind.
+ *  4. Kill-switch: if the day's loss exceeds DAILY_LOSS_LIMIT_PCT, halt
+ *     new buys (stop-loss exits above have already run).
  *  5. Discovery + scoring (live CoinGecko). The best-scoring tradeable
  *     candidate at or above SCORE_BUY_THRESHOLD, passing filters and
  *     exposure limits, is bought at most MAX_TRADE_PCT of the portfolio.
@@ -99,65 +104,73 @@ export async function runCycle(
   const solValueUsd = solPriceUsd === null ? 0 : solBalance * solPriceUsd;
 
   let state = await loadPositions(cfg.dataDir);
+
+  // Live prices for open positions, fetched once and reused for both
+  // mark-to-market valuation and the stop-loss check.
+  const openPositions = state.positions.filter((p) => p.status === "open");
+  const livePrices: Record<string, number | null> = {};
+  if (openPositions.length > 0) {
+    try {
+      const prices = await client.getTokenPrices(
+        openPositions.map((p) => p.mint),
+      );
+      for (const p of openPositions) livePrices[p.mint] = prices[p.mint]?.usd ?? null;
+    } catch (err) {
+      console.warn(
+        `[agent] live price lookup for positions failed: ${(err as Error).message}`,
+      );
+      for (const p of openPositions) livePrices[p.mint] = null;
+    }
+  }
+  const mtmExposure = () => openExposureUsd(state, livePrices);
+  const mtmPortfolio = () => solValueUsd + mtmExposure();
+
   if (state.date !== today()) {
-    // New day: reset the kill-switch baseline to the current value.
+    // New day: reset the kill-switch baseline to the current MTM value.
     state = {
       date: today(),
-      dayStartPortfolioUsd: solValueUsd + openExposureUsd(state),
+      dayStartPortfolioUsd: mtmPortfolio(),
       positions: state.positions,
     };
     await savePositions(cfg.dataDir, state);
   }
   if (state.dayStartPortfolioUsd === 0 && solValueUsd > 0) {
-    state.dayStartPortfolioUsd = solValueUsd + openExposureUsd(state);
+    state.dayStartPortfolioUsd = mtmPortfolio();
     await savePositions(cfg.dataDir, state);
   }
-  const portfolioUsd = solValueUsd + openExposureUsd(state);
+  let portfolioUsd = mtmPortfolio();
   const decisions: DecisionEntry[] = [];
   const log = async (e: DecisionEntry) => {
     decisions.push(e);
     await appendDecision(cfg.dataDir, e);
   };
 
-  // Kill-switch.
-  if (
-    dailyLossExceeded(state.dayStartPortfolioUsd, portfolioUsd, cfg)
-  ) {
-    const reason =
-      `Kill-switch: portfolio $${portfolioUsd.toFixed(2)} is more than ` +
-      `${(cfg.dailyLossLimitPct * 100).toFixed(0)}% below the day-start ` +
-      `$${state.dayStartPortfolioUsd.toFixed(2)}. Trading halted.`;
-    console.log(`[agent] ${reason}`);
-    await log({
-      timestamp, cycle, mint: null, symbol: "PORTFOLIO", source: null,
-      score: null, momentum: null, liquidity: null, risk: null,
-      riskReasons: [], decision: "HALT", reason, amountUsd: null,
-      entryPriceUsd: null, txSignature: null, result: "halted",
-    });
-    return {
-      cycle, timestamp, network: cfg.solanaNetwork, portfolioUsd,
-      solBalance, solPriceUsd, candidates: [], decisions,
-      openPositions: state.positions.filter((p) => p.status === "open"),
-      halted: true, haltReason: reason,
-    };
-  }
-
-  // Stop-loss management on open positions.
-  const openPositions = state.positions.filter((p) => p.status === "open");
+  // Stop-loss management FIRST: a halted cycle must still exit losing
+  // positions. The kill-switch below only blocks NEW buys.
+  let exitBlind = false;
   if (openPositions.length > 0) {
-    let prices: Record<string, { usd: number | null }> = {};
-    try {
-      prices = await client.getTokenPrices(
-        openPositions.map((p) => p.mint),
-      );
-    } catch (err) {
-      console.warn(
-        `[agent] live price lookup for positions failed: ${(err as Error).message}`,
-      );
-    }
     for (const pos of openPositions) {
-      const current = prices[pos.mint]?.usd;
-      if (current === null || current === undefined) continue;
+      const current = livePrices[pos.mint];
+      if (current === null || current === undefined) {
+        // Price unavailable: do NOT skip silently. Log per position and
+        // pause new buys while exits are blind.
+        exitBlind = true;
+        console.warn(
+          `[agent] SKIP exit check ${pos.symbol}: no live price; position left open, new buys paused.`,
+        );
+        await log({
+          timestamp, cycle, mint: pos.mint, symbol: pos.symbol, source: null,
+          score: null, momentum: null, liquidity: null, risk: null,
+          riskReasons: [],
+          decision: "SKIP",
+          reason:
+            `Exit check skipped: no live CoinGecko price for ${pos.symbol}; ` +
+            `stop-loss cannot be evaluated, position left open, new buys paused this cycle.`,
+          amountUsd: pos.amountUsd, entryPriceUsd: pos.entryPriceUsd,
+          txSignature: null, result: "exit-blind, no live price",
+        });
+        continue;
+      }
       const change = pnlPct(pos.entryPriceUsd, current);
       console.log(
         `[agent] position ${pos.symbol}: entry $${pos.entryPriceUsd} -> ` +
@@ -194,15 +207,35 @@ export async function runCycle(
           );
         } else {
           trade = await executeDevnetSell(
-            connection, vault, wallet.publicKey, proceedsSol,
+            cfg, connection, vault, wallet.publicKey, proceedsSol,
           );
         }
       } catch (err) {
         error = (err as Error).message;
       }
+      if (error || !trade) {
+        // Sell FAILED: the position stays open and is retried next cycle.
+        // Never mark it closed on an error.
+        console.warn(
+          `[agent] STOP-LOSS FAILED ${pos.symbol}: ${error ?? "unknown executor error"}; position left open.`,
+        );
+        await log({
+          timestamp, cycle, mint: pos.mint, symbol: pos.symbol, source: null,
+          score: null, momentum: null, liquidity: null, risk: null,
+          riskReasons: [],
+          decision: "SELL_STOPLOSS",
+          reason:
+            `Stop-loss sell FAILED for ${pos.symbol} at $${current} ` +
+            `(${change.toFixed(1)}% vs entry): ${error ?? "unknown executor error"}. ` +
+            `Position left OPEN and will be retried next cycle.`,
+          amountUsd: pos.amountUsd, entryPriceUsd: pos.entryPriceUsd,
+          txSignature: null, result: "execution-failed, position left open",
+        });
+        continue;
+      }
       pos.status = "closed";
       pos.closePriceUsd = current;
-      pos.closeTx = trade?.signature ?? null;
+      pos.closeTx = trade.signature;
       pos.closeReason = "stop-loss";
       pos.closedAt = timestamp;
       await savePositions(cfg.dataDir, state);
@@ -215,18 +248,43 @@ export async function runCycle(
           `Stop-loss: price fell ${Math.abs(change).toFixed(1)}% from entry ` +
           `$${pos.entryPriceUsd} to $${current} (limit ${(cfg.stopLossPct * 100).toFixed(0)}%).`,
         amountUsd: pos.amountUsd, entryPriceUsd: pos.entryPriceUsd,
-        txSignature: trade?.signature ?? null,
-        result: error ?? trade?.note ?? "sold",
+        txSignature: trade.signature,
+        result: trade.note ?? "sold",
       });
       console.log(
-        `[agent] STOP-LOSS sold ${pos.symbol} tx=${trade?.signature ?? error}`,
+        `[agent] STOP-LOSS sold ${pos.symbol} tx=${trade.signature}`,
       );
     }
+  }
+  // Recompute after exits: closed positions no longer count.
+  portfolioUsd = mtmPortfolio();
+
+  // Kill-switch (after exits): halt NEW buys only.
+  if (
+    dailyLossExceeded(state.dayStartPortfolioUsd, portfolioUsd, cfg)
+  ) {
+    const reason =
+      `Kill-switch: portfolio $${portfolioUsd.toFixed(2)} is more than ` +
+      `${(cfg.dailyLossLimitPct * 100).toFixed(0)}% below the day-start ` +
+      `$${state.dayStartPortfolioUsd.toFixed(2)}. New buys halted (stop-loss exits already ran).`;
+    console.log(`[agent] ${reason}`);
+    await log({
+      timestamp, cycle, mint: null, symbol: "PORTFOLIO", source: null,
+      score: null, momentum: null, liquidity: null, risk: null,
+      riskReasons: [], decision: "HALT", reason, amountUsd: null,
+      entryPriceUsd: null, txSignature: null, result: "halted",
+    });
+    return {
+      cycle, timestamp, network: cfg.solanaNetwork, portfolioUsd,
+      solBalance, solPriceUsd, candidates: [], decisions,
+      openPositions: state.positions.filter((p) => p.status === "open"),
+      halted: true, haltReason: reason,
+    };
   }
 
   // Discovery + scoring.
   const candidates = await discover(client, cfg);
-  const exposure = openExposureUsd(state);
+  const exposure = mtmExposure();
   let bought = false;
 
   for (const c of candidates) {
@@ -242,6 +300,17 @@ export async function runCycle(
       risk: c.score?.risk ?? null,
       riskReasons: c.score?.reasons ?? [],
     };
+    if (c.score?.allInputsUnknown) {
+      await log({
+        ...base, decision: "WATCH",
+        reason:
+          `All scoring inputs unknown (no price changes, no liquidity, no ` +
+          `risk flags); total capped at ${c.score.total} — watch only, never a buy.`,
+        amountUsd: null, entryPriceUsd: c.priceUsd, txSignature: null,
+        result: "watchlist, inputs unknown",
+      });
+      continue;
+    }
     if (!filter.pass) {
       await log({
         ...base, decision: "SKIP",
@@ -288,6 +357,17 @@ export async function runCycle(
           `but this was a scan-only run; no trade executed.`,
         amountUsd: null, entryPriceUsd: c.priceUsd, txSignature: null,
         result: "scan-only, no trade",
+      });
+      continue;
+    }
+    if (exitBlind) {
+      await log({
+        ...base, decision: "SKIP",
+        reason:
+          `New buys paused this cycle: a stop-loss exit could not be priced ` +
+          `(no live price for an open position), so buying blind is refused.`,
+        amountUsd: null, entryPriceUsd: c.priceUsd, txSignature: null,
+        result: "buy-paused, exit blind",
       });
       continue;
     }

@@ -104,16 +104,81 @@ export async function loadPositions(
   dataDir: string,
 ): Promise<PositionState> {
   const file = positionsPath(dataDir);
+  let raw: string;
   try {
-    const raw = await fs.readFile(file, "utf8");
-    return JSON.parse(raw) as PositionState;
-  } catch {
-    return {
-      date: new Date().toISOString().slice(0, 10),
-      dayStartPortfolioUsd: 0,
-      positions: [],
-    };
+    raw = await fs.readFile(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return {
+        date: new Date().toISOString().slice(0, 10),
+        dayStartPortfolioUsd: 0,
+        positions: [],
+      };
+    }
+    throw new Error(
+      `Cannot read positions file ${file}: ${(err as Error).message}`,
+    );
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    await backupCorruptState(file, raw);
+    throw new Error(
+      `Positions file ${file} is corrupt JSON (${(err as Error).message}); ` +
+        `a backup copy was saved next to it and the state was NOT reset.`,
+    );
+  }
+  const state = validatePositionState(parsed);
+  if (!state) {
+    await backupCorruptState(file, raw);
+    throw new Error(
+      `Positions file ${file} failed validation (bad shape or out-of-range ` +
+        `values); a backup copy was saved next to it and the state was NOT reset.`,
+    );
+  }
+  return state;
+}
+
+async function backupCorruptState(file: string, raw: string): Promise<void> {
+  const backup = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  try {
+    await fs.writeFile(backup, raw, "utf8");
+  } catch {
+    // Best-effort; the throw still protects the original file.
+  }
+}
+
+function isFiniteNonNegative(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
+function validatePosition(p: unknown): p is Position {
+  if (typeof p !== "object" || p === null) return false;
+  const o = p as Record<string, unknown>;
+  if (typeof o.mint !== "string" || o.mint.length === 0) return false;
+  if (typeof o.symbol !== "string") return false;
+  if (!isFiniteNonNegative(o.entryPriceUsd) || (o.entryPriceUsd as number) <= 0) return false;
+  if (!isFiniteNonNegative(o.amountTokens)) return false;
+  if (!isFiniteNonNegative(o.amountUsd)) return false;
+  if (!(o.entryTx === null || typeof o.entryTx === "string")) return false;
+  if (typeof o.openedAt !== "string") return false;
+  if (o.status !== "open" && o.status !== "closed") return false;
+  if (!(o.closePriceUsd === null || isFiniteNonNegative(o.closePriceUsd))) return false;
+  if (!(o.closeTx === null || typeof o.closeTx === "string")) return false;
+  if (!(o.closeReason === null || typeof o.closeReason === "string")) return false;
+  if (!(o.closedAt === null || typeof o.closedAt === "string")) return false;
+  return true;
+}
+
+function validatePositionState(parsed: unknown): PositionState | null {
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const o = parsed as Record<string, unknown>;
+  if (typeof o.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(o.date)) return null;
+  if (!isFiniteNonNegative(o.dayStartPortfolioUsd)) return null;
+  if (!Array.isArray(o.positions)) return null;
+  if (!o.positions.every(validatePosition)) return null;
+  return parsed as PositionState;
 }
 
 export async function savePositions(
@@ -125,10 +190,25 @@ export async function savePositions(
   await fs.writeFile(file, JSON.stringify(state, null, 2) + "\n", "utf8");
 }
 
-export function openExposureUsd(state: PositionState): number {
+/**
+ * Open exposure in USD. With live prices, positions are marked to market
+ * (amountTokens * live price); without them, entry value is used.
+ * A live price of null/NaN falls back to entry value for that position.
+ */
+export function openExposureUsd(
+  state: PositionState,
+  livePrices?: Record<string, number | null>,
+): number {
   return state.positions
     .filter((p) => p.status === "open")
-    .reduce((sum, p) => sum + p.amountUsd, 0);
+    .reduce((sum, p) => {
+      const live = livePrices?.[p.mint];
+      const value =
+        typeof live === "number" && Number.isFinite(live) && live > 0
+          ? p.amountTokens * live
+          : p.amountUsd;
+      return sum + value;
+    }, 0);
 }
 
 export async function saveLastScan(

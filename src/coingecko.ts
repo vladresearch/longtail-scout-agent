@@ -306,7 +306,7 @@ export class CoinGeckoClient {
     );
     const out: Record<string, number> = {};
     for (const [id, v] of Object.entries(data)) {
-      if (typeof v?.usd === "number") out[id] = v.usd;
+      if (typeof v?.usd === "number" && Number.isFinite(v.usd)) out[id] = v.usd;
     }
     return out;
   }

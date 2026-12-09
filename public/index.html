@@ -83,9 +83,9 @@ async function load() {
       : '<p class="empty">No candidates in the last scan.</p>';
 
     const open = (s.positions || []).filter(p => p.status === 'open');
-    document.getElementById('positions').innerHTML = open.length ? '<table><tr><th>Token</th><th>Entry</th><th>Amount</th><th>Value</th><th>Entry tx</th><th>Opened</th></tr>' +
+    document.getElementById('positions').innerHTML = (open.length ? '<table><tr><th>Token</th><th>Entry</th><th>Amount</th><th>Value</th><th>Entry tx</th><th>Opened</th></tr>' +
       open.map(p => '<tr><td><strong>' + esc(p.symbol) + '</strong><br><span class="mono">' + esc(p.mint) + '</span></td><td>$' + p.entryPriceUsd + '</td><td>' + p.amountTokens.toFixed(2) + '</td><td>$' + p.amountUsd.toFixed(2) + '</td><td class="mono">' + (p.entryTx ? '<a href="https://explorer.solana.com/tx/' + p.entryTx + '?cluster=devnet" target="_blank" rel="noreferrer">' + esc(p.entryTx.slice(0, 20)) + '…</a>' : '—') + '</td><td>' + new Date(p.openedAt).toLocaleString() + '</td></tr>').join('') + '</table>'
-      : '<p class="empty">No open positions.</p>';
+      : '<p class="empty">No open positions.</p>') + '<p class="empty">Devnet positions are ledger-tracked, SOL leg only — the SOL transfer settles on-chain, but the token leg has no devnet AMM pool and no on-chain receipt.</p>';
 
     const decs = s.decisions || [];
     document.getElementById('decisions').innerHTML = decs.length ? '<table><tr><th>Time</th><th>Decision</th><th>Token</th><th>Score</th><th>Reason</th><th>Tx</th></tr>' +

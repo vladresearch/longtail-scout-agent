@@ -22,17 +22,24 @@
  * Risk (0-100, higher = safer): starts at 100, subtracts penalties.
  *   mint authority still active   -25
  *   freeze authority still active -20
- *   top-10 holders > 50%          -15  (or > 30%: -8)
  *   pool younger than 24h          -10
  *   CoinGecko GT score < 50        -10  (only when a GT score is present)
  *   Unknown fields are NOT penalised: absence of data is not evidence
  *   of risk, it just means the other components carry the score.
+ *
+ * Holder concentration is NOT scored: the CoinGecko endpoints used here
+ * return only a holder count, never a top-10 share, so no concentration
+ * penalty can be filled from available data and none is applied.
+ *
+ * All-unknown guard: when momentum, liquidity AND risk inputs are all
+ * unknown, the total is capped at 49 (below any buy threshold >= 50) and
+ * the candidate is flagged allInputsUnknown so the agent forces WATCH.
+ * Unknown input must never default to the safest-looking score.
  */
 
 export interface RiskFlags {
   mintAuthorityActive?: boolean;
   freezeAuthorityActive?: boolean;
-  top10HolderSharePct?: number | null;
   poolAgeHours?: number | null;
   gtScore?: number | null;
 }
@@ -52,6 +59,8 @@ export interface ScoreBreakdown {
   risk: number;
   total: number;
   reasons: string[];
+  /** True when momentum, liquidity and risk inputs were all unknown. */
+  allInputsUnknown: boolean;
 }
 
 const clamp = (v: number, lo: number, hi: number) =>
@@ -87,19 +96,6 @@ export function scoreRisk(c: Scorable): { score: number; reasons: string[] } {
     score -= 20;
     reasons.push("freeze authority still active (-20)");
   }
-  if (r.top10HolderSharePct !== null && r.top10HolderSharePct !== undefined) {
-    if (r.top10HolderSharePct > 50) {
-      score -= 15;
-      reasons.push(
-        `top-10 holders own ${r.top10HolderSharePct.toFixed(1)}% (-15)`,
-      );
-    } else if (r.top10HolderSharePct > 30) {
-      score -= 8;
-      reasons.push(
-        `top-10 holders own ${r.top10HolderSharePct.toFixed(1)}% (-8)`,
-      );
-    }
-  }
   if (r.poolAgeHours !== null && r.poolAgeHours !== undefined) {
     if (r.poolAgeHours < 24) {
       score -= 10;
@@ -115,9 +111,28 @@ export function scoreRisk(c: Scorable): { score: number; reasons: string[] } {
 
 export function scoreCandidate(c: Scorable): ScoreBreakdown {
   const round1 = (v: number) => Math.round(v * 10) / 10;
+  const momentumKnown =
+    c.priceChange1hPct !== null && c.priceChange1hPct !== undefined ||
+    c.priceChange24hPct !== null && c.priceChange24hPct !== undefined ||
+    c.priceChange7dPct !== null && c.priceChange7dPct !== undefined;
+  const liquidityKnown =
+    c.liquidityUsd !== null && c.liquidityUsd !== undefined;
+  const r = c.risk ?? {};
+  const riskKnown =
+    r.mintAuthorityActive !== undefined ||
+    r.freezeAuthorityActive !== undefined ||
+    (r.poolAgeHours !== null && r.poolAgeHours !== undefined) ||
+    (r.gtScore !== null && r.gtScore !== undefined);
+  const allInputsUnknown = !momentumKnown && !liquidityKnown && !riskKnown;
   const momentum = round1(scoreMomentum(c));
   const liquidity = round1(scoreLiquidity(c));
   const { score: risk, reasons } = scoreRisk(c);
-  const total = round1(0.4 * momentum + 0.3 * liquidity + 0.3 * risk);
-  return { momentum, liquidity, risk: round1(risk), total, reasons };
+  let total = round1(0.4 * momentum + 0.3 * liquidity + 0.3 * risk);
+  if (allInputsUnknown) {
+    // Unknown inputs defaulted to momentum 50 / risk 100 above; never
+    // let that look buyable.
+    total = Math.min(total, 49);
+    reasons.push("all scoring inputs unknown — total capped at 49, watch only");
+  }
+  return { momentum, liquidity, risk: round1(risk), total, reasons, allInputsUnknown };
 }

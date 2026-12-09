@@ -38,6 +38,11 @@ export async function startDashboard(cfg: Config): Promise<void> {
             decisions: decisions.slice(-20).reverse(),
             positions: positions.positions,
             dayStartPortfolioUsd: positions.dayStartPortfolioUsd,
+            // Devnet positions are ledger-tracked, SOL leg only: the SOL
+            // transfer settles on-chain, the token leg has no devnet pool
+            // and is tracked in the ledger at the live CoinGecko price.
+            settlementNote:
+              "Devnet positions are ledger-tracked, SOL leg only — token leg has no on-chain receipt.",
             lastScan,
             limits: {
               maxTradePct: cfg.maxTradePct,
@@ -69,7 +74,8 @@ export async function startDashboard(cfg: Config): Promise<void> {
     },
   );
   await new Promise<void>((resolve) => {
-    server.listen(cfg.dashboardPort, () => {
+    // Localhost only: the dashboard exposes agent state with no auth.
+    server.listen(cfg.dashboardPort, "127.0.0.1", () => {
       console.log(
         `[dashboard] Longtail Scout dashboard at http://localhost:${cfg.dashboardPort}`,
       );

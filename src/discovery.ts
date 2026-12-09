@@ -162,14 +162,12 @@ export async function discover(
 ): Promise<Candidate[]> {
   const byKey = new Map<string, Candidate>();
 
-  // (d) Explicit watchlist mints (WATCH_MINTS): screened with live token
-  // data. This is the path that works on the keyless demo API, where
-  // new_pools requires a key — and it lets a judge screen a token they
-  // care about without waiting for it to appear in new pools.
-  const watchMints = (process.env.WATCH_MINTS ?? "")
-    .split(",")
-    .map((m) => m.trim())
-    .filter(Boolean);
+  // (d) Explicit watchlist mints (cfg.watchMints, validated in loadConfig):
+  // screened with live token data. This is the path that works on the
+  // keyless demo API, where new_pools requires a key — and it lets a judge
+  // screen a token they care about without waiting for it to appear in
+  // new pools.
+  const watchMints = cfg.watchMints;
   for (const mint of watchMints) {
     try {
       const [market, info] = await Promise.all([

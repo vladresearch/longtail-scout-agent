@@ -57,19 +57,23 @@ describe("scoring math", () => {
     assert.equal(reasons.length, 2);
   });
 
-  it("risk penalises holder concentration bands", () => {
-    assert.equal(
-      scoreRisk({ risk: { top10HolderSharePct: 60 } }).score,
-      85,
-    );
-    assert.equal(
-      scoreRisk({ risk: { top10HolderSharePct: 40 } }).score,
-      92,
-    );
-    assert.equal(
-      scoreRisk({ risk: { top10HolderSharePct: 20 } }).score,
-      100,
-    );
+  it("holder concentration is NOT penalised: no top-10 share in CoinGecko data", () => {
+    // The CoinGecko endpoints used here return only a holder count, never
+    // a top-10 share, so no concentration penalty exists to apply.
+    assert.equal(scoreRisk({ risk: {} }).score, 100);
+  });
+
+  it("all-unknown inputs cap the total at 49 and flag watch-only", () => {
+    const s = scoreCandidate({});
+    assert.equal(s.allInputsUnknown, true);
+    assert.equal(s.total, 49);
+    assert.match(s.reasons.join(" "), /all scoring inputs unknown/);
+  });
+
+  it("partially known inputs are not capped", () => {
+    const s = scoreCandidate({ priceChange24hPct: 10 });
+    assert.equal(s.allInputsUnknown, false);
+    assert.ok(s.total > 49);
   });
 
   it("risk does not penalise unknown fields", () => {

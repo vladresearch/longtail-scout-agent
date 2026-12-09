@@ -55,8 +55,9 @@ market data, and SOL price work, but **all onchain endpoints (new pools,
 token data, token prices) return 401 without a key** — so discovery is
 limited to the trending watchlist and no tradeable mint is found. That is a
 CoinGecko API limitation, verified live on 9 Dec 2026, not a bug in this
-agent. With a key, new-pool discovery works end to end (verified live with
-the Analyst key via the official connector: 20 pools returned).
+agent. With a key, new-pool discovery works end to end: new-pool parsing
+is verified against a captured pro-API fixture (3 pools in
+`tests/fixtures/new-pools-probe.json`).
 
 ### 2. Fund the devnet wallet (free test SOL only)
 
@@ -82,7 +83,7 @@ npm run trade      # one full cycle on devnet (trade --once)
 npm run daemon     # loop a cycle every CYCLE_MINUTES (default 15)
 npm run report     # summary of the decision log + positions
 npm run dashboard  # local dashboard at http://localhost:3000
-npm test           # 31 unit tests (scoring, risk, gating, log format, discovery)
+npm test           # 50 unit tests (scoring, risk, gating, log format, discovery, reviewer fixes)
 ```
 
 ## How CoinGecko API is used
@@ -140,8 +141,10 @@ kit requires.
   the v1 API rejects the devnet USDC mint with HTTP 400
   (`outputMint cannot be parsed: WrongSize`) — so the devnet path uses the
   CoinGecko price and the code falls back gracefully. The devnet
-  settlement transactions were built and signed offline and their
-  signatures verified (`verifySignatures() === true`); broadcast fails
+  settlement transaction shape is verified offline: `buildAndVerifySignedTransfer`
+  in `src/executor.ts` builds a transfer, signs it, and asserts
+  `verifySignatures() === true` (covered by `tests/fixes.test.ts`, including
+  a tamper-after-sign case that must fail verification); broadcast fails
   only on funds ("This account may not be used to pay transaction fees")
   because the devnet wallet is unfunded (see faucet note above).
 
@@ -157,10 +160,15 @@ total = 0.40 * momentum + 0.30 * liquidity + 0.30 * risk
   +5 when 24h volume is >2× liquidity, −10 when it is <0.05× (stale
   pool). Unknown liquidity scores 0.
 - **Risk** (higher = safer) — starts at 100, subtracts: mint authority
-  still active −25; freeze authority still active −20; top-10 holders
-  >50% −15 (>30% −8); pool younger than 24h −10; CoinGecko GT score <50
-  −10 (only when a GT score is present). Unknown fields are *not*
-  penalised — absence of data is not evidence of risk.
+  still active −25; freeze authority still active −20; pool younger than
+  24h −10; CoinGecko GT score <50 −10 (only when a GT score is present).
+  Unknown fields are *not* penalised — absence of data is not evidence of
+  risk. Holder concentration is *not* scored: the CoinGecko endpoints used
+  here return only a holder count, never a top-10 share, so no
+  concentration penalty can be filled from available data. When momentum,
+  liquidity, and risk inputs are *all* unknown, the total is capped at 49
+  and the candidate is forced to WATCH — unknown input never defaults to
+  a buyable score.
 
 Default buy threshold is **65** (`SCORE_BUY_THRESHOLD`). A worked example
 from the live fixture run on 9 Dec 2026: LEANLAB — momentum 68.2,
@@ -177,7 +185,8 @@ see "Current status").
 | `DAILY_LOSS_LIMIT_PCT` | 0.05 | Halt everything if the day's loss exceeds 5% |
 | `MAX_MARKET_CAP_USD` | 50,000,000 | Discovery filter: skip above this cap |
 | `MIN_LIQUIDITY_USD` | 10,000 | Discovery filter: skip below this liquidity |
-| `CYCLE_MINUTES` | 15 | Daemon loop interval |
+| `JUPITER_SLIPPAGE_BPS` | 50 | Swap slippage tolerance, basis points |
+| `MAX_PRICE_IMPACT_PCT` | 5 | Max Jupiter price impact (%) a mainnet swap accepts |
 
 ## Mainnet gating (read this before touching real funds)
 
@@ -213,7 +222,7 @@ src/
   cli.ts                scan / trade --once / faucet / daemon / report / dashboard
   dashboard.ts          zero-dependency local dashboard server
 public/index.html       dashboard UI (portfolio, positions, candidates, log)
-tests/                  node:test suites (31 tests) + a real captured API fixture
+tests/                  node:test suites (50 tests) + a real captured API fixture
 docs/screenshots/       dashboard + CLI captures from real runs
 ```
 
@@ -224,7 +233,7 @@ specific tokens with live token data in addition to new pools.
 
 What is verified by real runs:
 
-- `npm test`: **31/31 pass** (scoring math, risk limits, mainnet gating,
+- `npm test`: **50/50 pass** (scoring math, risk limits, mainnet gating,
   decision-log format, discovery filters, live-response parsing against a
   real captured pro-API fixture).
 - `npm run scan` against the live demo API: real trending coins scored and
@@ -234,7 +243,7 @@ What is verified by real runs:
   pipeline, scoring, filters, and risk checks all run; the agent correctly
   **refused to trade because the devnet wallet holds 0 SOL** and logged
   the reason.
-- Pro-API `new_pools` verified live with the Analyst key (20 pools).
+- Pro-API `new_pools` parsing verified against the captured fixture (3 pools).
 - Jupiter v1 mainnet quote verified live (see above).
 - Devnet settlement transactions built, signed, and signature-verified;
   broadcast fails only on missing funds.

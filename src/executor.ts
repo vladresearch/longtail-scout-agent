@@ -32,7 +32,7 @@ import {
   Transaction,
   VersionedTransaction,
 } from "@solana/web3.js";
-import { getAssociatedTokenAddress } from "@solana/spl-token";
+import { getAssociatedTokenAddress, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import type { Config } from "./config.js";
 import { requireLiveTrading } from "./config.js";
 
@@ -93,10 +93,130 @@ export async function getJupiterQuote(
     slippageBps: String(cfg.jupiterSlippageBps),
   });
   const data = (await jupiterFetch(cfg, `/quote?${params.toString()}`)) as JupiterQuote;
-  if (!data || typeof data.outAmount !== "string") {
+  verifyJupiterQuote(cfg, data, inputMint, outputMint, amountLamports);
+  return data;
+}
+
+/**
+ * Verify a Jupiter quote actually answers the request we sent, instead of
+ * trusting only the outAmount string. Throws on any mismatch.
+ */
+export function verifyJupiterQuote(
+  cfg: Config,
+  data: JupiterQuote,
+  inputMint: string,
+  outputMint: string,
+  amountLamports: number,
+): void {
+  if (!data || typeof data.outAmount !== "string" || !/^\d+$/.test(data.outAmount)) {
     throw new Error("Jupiter quote returned no route for this pair.");
   }
-  return data;
+  if (data.inputMint !== inputMint) {
+    throw new Error(
+      `Jupiter quote inputMint mismatch: got ${data.inputMint}, expected ${inputMint}.`,
+    );
+  }
+  if (data.outputMint !== outputMint) {
+    throw new Error(
+      `Jupiter quote outputMint mismatch: got ${data.outputMint}, expected ${outputMint}.`,
+    );
+  }
+  if (data.slippageBps !== cfg.jupiterSlippageBps) {
+    throw new Error(
+      `Jupiter quote slippageBps mismatch: got ${data.slippageBps}, expected ${cfg.jupiterSlippageBps}.`,
+    );
+  }
+  if (data.inAmount !== String(amountLamports)) {
+    throw new Error(
+      `Jupiter quote inAmount mismatch: got ${data.inAmount}, expected ${amountLamports}.`,
+    );
+  }
+  const impact = Number(data.priceImpactPct);
+  if (!Number.isFinite(impact)) {
+    throw new Error("Jupiter quote has no numeric priceImpactPct; refusing to swap blind.");
+  }
+  if (impact > cfg.maxPriceImpactPct) {
+    throw new Error(
+      `Jupiter quote price impact ${impact}% exceeds MAX_PRICE_IMPACT_PCT ${cfg.maxPriceImpactPct}%.`,
+    );
+  }
+}
+
+/** Reject a devnet settlement if the connection is not a devnet RPC. */
+export function assertDevnetConnection(cfg: Config, connection: Connection): void {
+  if (cfg.solanaNetwork === "mainnet-beta") {
+    throw new Error(
+      "Devnet settlement refused: SOLANA_NETWORK is mainnet-beta.",
+    );
+  }
+  let host = "";
+  try {
+    host = new URL(connection.rpcEndpoint).hostname.toLowerCase();
+  } catch {
+    throw new Error(
+      `Devnet settlement refused: cannot parse RPC endpoint ${connection.rpcEndpoint}.`,
+    );
+  }
+  if (host.includes("mainnet")) {
+    throw new Error(
+      `Devnet settlement refused: RPC host ${host} looks like mainnet.`,
+    );
+  }
+}
+
+/**
+ * Inspect a deserialized Jupiter swap transaction BEFORE signing it.
+ * Checks: at least one instruction; the wallet is an account on the tx;
+ * the output (or input) mint's associated token account is among the tx
+ * accounts, so the swap actually touches the token we asked for; every
+ * program id parses as a real public key. Returns the program ids seen.
+ */
+export function inspectSwapTransaction(
+  tx: VersionedTransaction,
+  wallet: Keypair,
+  inputMint: string,
+  outputMint: string,
+): string[] {
+  const instructions = tx.message.compiledInstructions;
+  if (instructions.length === 0) {
+    throw new Error("Jupiter swap transaction has no instructions; refusing to sign.");
+  }
+  const keys = tx.message.staticAccountKeys;
+  if (!keys.some((k) => k.equals(wallet.publicKey))) {
+    throw new Error(
+      "Jupiter swap transaction does not involve the wallet; refusing to sign.",
+    );
+  }
+  const programIds: string[] = [];
+  for (const ix of instructions) {
+    const programId = keys[ix.programIdIndex];
+    if (!programId) {
+      throw new Error("Jupiter swap transaction has an instruction with no program id; refusing to sign.");
+    }
+    programIds.push(programId.toBase58());
+  }
+  const keySet = new Set(keys.map((k) => k.toBase58()));
+  const atao = (mint: string): string | null => {
+    try {
+      // ATA derivation is synchronous via getAssociatedTokenAddressSync.
+      return getAssociatedTokenAddressSync(new PublicKey(mint), wallet.publicKey).toBase58();
+    } catch {
+      return null;
+    }
+  };
+  const outAta = atao(outputMint);
+  const inAta = inputMint === SOL_MINT ? null : atao(inputMint);
+  const touchesMint =
+    keySet.has(outputMint) || keySet.has(inputMint) ||
+    (outAta !== null && keySet.has(outAta)) ||
+    (inAta !== null && keySet.has(inAta));
+  if (!touchesMint) {
+    throw new Error(
+      "Jupiter swap transaction touches neither the input nor the output mint " +
+        "(nor their associated token accounts); refusing to sign blind.",
+    );
+  }
+  return programIds;
 }
 
 /**
@@ -112,6 +232,16 @@ export async function executeMainnetSwap(
   amountLamports: number,
 ): Promise<ExecutedTrade> {
   requireLiveTrading(cfg);
+  if (new URL(cfg.solanaRpcUrl).hostname.toLowerCase().includes("devnet")) {
+    throw new Error(
+      "Mainnet swap refused: SOLANA_RPC_URL points at devnet while SOLANA_NETWORK=mainnet-beta.",
+    );
+  }
+  if (new URL(connection.rpcEndpoint).hostname.toLowerCase().includes("devnet")) {
+    throw new Error(
+      "Mainnet swap refused: connected RPC looks like devnet while SOLANA_NETWORK=mainnet-beta.",
+    );
+  }
   const quote = await getJupiterQuote(cfg, inputMint, outputMint, amountLamports);
   const swap = (await jupiterFetch(cfg, "/swap", {
     method: "POST",
@@ -126,6 +256,9 @@ export async function executeMainnetSwap(
   }
   const txBuf = Buffer.from(swap.swapTransaction, "base64");
   const tx = VersionedTransaction.deserialize(txBuf);
+  // Inspect before signing: never blind-sign a swap transaction.
+  const programIds = inspectSwapTransaction(tx, wallet, inputMint, outputMint);
+  console.log(`[executor] swap tx programs: ${programIds.join(", ")}`);
   tx.sign([wallet]);
   const signature = await connection.sendRawTransaction(tx.serialize(), {
     skipPreflight: false,
@@ -142,6 +275,28 @@ export async function executeMainnetSwap(
     outAmount: quote.outAmount,
     note: `Jupiter v1 swap ${amountLamports} lamports -> ${quote.outAmount} (output mint ${outputMint}), price impact ${quote.priceImpactPct}%.`,
   };
+}
+
+/**
+ * Build + sign a devnet SOL transfer OFFLINE and verify its signatures
+ * without broadcasting. Returns true only when verifySignatures() passes.
+ * Used by tests and by the README's settlement claim; nothing here moves
+ * funds. A dummy blockhash is used because no RPC round-trip is needed to
+ * prove the signature itself is valid.
+ */
+export function buildAndVerifySignedTransfer(
+  from: Keypair,
+  to: PublicKey,
+  lamports: number,
+): boolean {
+  const tx = new Transaction().add(
+    SystemProgram.transfer({ fromPubkey: from.publicKey, toPubkey: to, lamports }),
+  );
+  tx.feePayer = from.publicKey;
+  // 32 zero bytes as base58 — a syntactically valid blockhash, never broadcast.
+  tx.recentBlockhash = "11111111111111111111111111111111";
+  tx.sign(from);
+  return tx.verifySignatures();
 }
 
 async function sendSolTransfer(
@@ -184,6 +339,7 @@ export async function executeDevnetBuy(
   mint: string,
   amountSol: number,
 ): Promise<ExecutedTrade> {
+  assertDevnetConnection(cfg, connection);
   const lamports = Math.round(amountSol * LAMPORTS_PER_SOL);
   if (lamports <= 0) throw new Error("Devnet buy amount must be positive.");
   let quoteNote = "Jupiter quote unavailable on devnet; using CoinGecko price.";
@@ -231,11 +387,13 @@ export async function executeDevnetBuy(
  * (vault -> wallet) for the sale proceeds.
  */
 export async function executeDevnetSell(
+  cfg: Config,
   connection: Connection,
   vault: Keypair,
   walletPubkey: PublicKey,
   amountSol: number,
 ): Promise<ExecutedTrade> {
+  assertDevnetConnection(cfg, connection);
   const lamports = Math.round(amountSol * LAMPORTS_PER_SOL);
   if (lamports <= 0) throw new Error("Devnet sell amount must be positive.");
   const signature = await sendSolTransfer(
