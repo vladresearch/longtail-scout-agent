@@ -1,0 +1,15 @@
+# Secrets and local state — never commit.
+.env
+*.json
+!package.json
+!package-lock.json
+!tsconfig.json
+wallet-*.json
+*-keypair.json
+state/
+logs/
+node_modules/
+dist/
+.DS_Store
+data/
+data-e2e/

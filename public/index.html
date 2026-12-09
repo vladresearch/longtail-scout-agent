@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Longtail Scout — Solana long-tail trading agent</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #0d1117; color: #e6edf3; }
+  header { padding: 20px 28px; border-bottom: 1px solid #30363d; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+  h1 { font-size: 22px; margin: 0; }
+  h1 span { color: #58a6ff; }
+  .sub { color: #8b949e; font-size: 13px; }
+  main { padding: 20px 28px 40px; max-width: 1100px; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 24px; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 14px 16px; }
+  .card .label { color: #8b949e; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+  .card .value { font-size: 24px; font-weight: 650; margin-top: 4px; }
+  .card .note { color: #8b949e; font-size: 12px; margin-top: 4px; }
+  h2 { font-size: 16px; margin: 24px 0 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #30363d; vertical-align: top; }
+  th { color: #8b949e; font-weight: 600; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .BUY { background: #1a7f37; color: #fff; }
+  .SKIP { background: #30363d; color: #e6edf3; }
+  .SELL_STOPLOSS, .SELL { background: #b62324; color: #fff; }
+  .WATCH { background: #9e6a03; color: #fff; }
+  .HALT { background: #8957e5; color: #fff; }
+  .scorebar { height: 8px; background: #30363d; border-radius: 4px; overflow: hidden; min-width: 80px; }
+  .scorebar > div { height: 100%; background: #58a6ff; }
+  footer { color: #8b949e; font-size: 12px; padding: 16px 28px 32px; border-top: 1px solid #30363d; }
+  footer a { color: #58a6ff; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; word-break: break-all; }
+  .empty { color: #8b949e; font-size: 13px; padding: 12px 0; }
+  #status { font-size: 12px; color: #8b949e; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Longtail Scout <span>— Solana long-tail trading agent</span></h1>
+    <div class="sub">Autonomous discovery, scoring and risk-managed execution on Solana devnet. Scores are computed by Longtail Scout from CoinGecko data — they are not CoinGecko fields.</div>
+  </div>
+  <div id="status">loading…</div>
+</header>
+<main>
+  <div class="grid" id="stats"></div>
+
+  <h2>Top candidates</h2>
+  <div id="candidates"><p class="empty">No scan yet — run <span class="mono">npm run scan</span> or <span class="mono">npm run trade</span>.</p></div>
+
+  <h2>Open positions</h2>
+  <div id="positions"><p class="empty">No open positions.</p></div>
+
+  <h2>Decision log (latest first)</h2>
+  <div id="decisions"><p class="empty">No decisions logged yet.</p></div>
+</main>
+<footer>
+  <p>Market and onchain data by <a href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">CoinGecko API</a>. Scores, labels and trading decisions are computed by Longtail Scout, not by CoinGecko. Trading on devnet by default; mainnet requires SOLANA_NETWORK=mainnet-beta AND LIVE_TRADING_CONFIRM=I_UNDERSTAND_REAL_FUNDS.</p>
+  <p>Run locally: <span class="mono">npm run scan</span> · <span class="mono">npm run trade</span> · <span class="mono">npm run daemon</span> · <span class="mono">npm run report</span></p>
+</footer>
+<script>
+async function load() {
+  try {
+    const res = await fetch('/api/state');
+    const s = await res.json();
+    document.getElementById('status').textContent =
+      'network: ' + s.network + ' · updated ' + new Date(s.generatedAt).toLocaleTimeString();
+    const scan = s.lastScan || {};
+    const stats = [
+      { label: 'Portfolio (USD)', value: '$' + (scan.portfolioUsd ?? 0).toFixed(2), note: 'SOL ' + (scan.solBalance ?? 0).toFixed(4) + (scan.solPriceUsd ? ' @ $' + scan.solPriceUsd.toFixed(2) : '') },
+      { label: 'Open positions', value: String((s.positions || []).filter(p => p.status === 'open').length), note: 'exposure cap ' + (s.limits.maxExposurePct * 100).toFixed(0) + '% · max/trade ' + (s.limits.maxTradePct * 100).toFixed(0) + '%' },
+      { label: 'Buy threshold', value: String(s.limits.scoreBuyThreshold) + ' / 100', note: 'stop-loss −' + (s.limits.stopLossPct * 100).toFixed(0) + '% · daily halt −' + (s.limits.dailyLossLimitPct * 100).toFixed(0) + '%' },
+      { label: 'Decisions logged', value: String((s.decisions || []).length), note: 'latest ' + ((s.decisions || [])[0] ? new Date(s.decisions[0].timestamp).toLocaleString() : '—') },
+    ];
+    document.getElementById('stats').innerHTML = stats.map(x =>
+      '<div class="card"><div class="label">' + x.label + '</div><div class="value">' + x.value + '</div><div class="note">' + x.note + '</div></div>').join('');
+
+    const cands = (scan.candidates || []).slice(0, 10);
+    document.getElementById('candidates').innerHTML = cands.length ? '<table><tr><th>Token</th><th>Source</th><th>Score</th><th>Mom / Liq / Risk</th><th>Price</th><th>Market cap</th><th>Liquidity</th></tr>' +
+      cands.map(c => '<tr><td><strong>' + esc(c.symbol) + '</strong><br><span class="mono">' + esc(String(c.mint || c.coinId || '')) + '</span></td><td>' + esc(c.source) + '</td><td><div class="scorebar"><div style="width:' + (c.score ? c.score.total : 0) + '%"></div></div>' + (c.score ? c.score.total : '—') + '</td><td>' + (c.score ? c.score.momentum + ' / ' + c.score.liquidity + ' / ' + c.score.risk : '—') + '</td><td>' + fmtUsd(c.priceUsd) + '</td><td>' + fmtUsd(c.marketCapUsd) + '</td><td>' + fmtUsd(c.liquidityUsd) + '</td></tr>').join('') + '</table>'
+      : '<p class="empty">No candidates in the last scan.</p>';
+
+    const open = (s.positions || []).filter(p => p.status === 'open');
+    document.getElementById('positions').innerHTML = open.length ? '<table><tr><th>Token</th><th>Entry</th><th>Amount</th><th>Value</th><th>Entry tx</th><th>Opened</th></tr>' +
+      open.map(p => '<tr><td><strong>' + esc(p.symbol) + '</strong><br><span class="mono">' + esc(p.mint) + '</span></td><td>$' + p.entryPriceUsd + '</td><td>' + p.amountTokens.toFixed(2) + '</td><td>$' + p.amountUsd.toFixed(2) + '</td><td class="mono">' + (p.entryTx ? '<a href="https://explorer.solana.com/tx/' + p.entryTx + '?cluster=devnet" target="_blank" rel="noreferrer">' + esc(p.entryTx.slice(0, 20)) + '…</a>' : '—') + '</td><td>' + new Date(p.openedAt).toLocaleString() + '</td></tr>').join('') + '</table>'
+      : '<p class="empty">No open positions.</p>';
+
+    const decs = s.decisions || [];
+    document.getElementById('decisions').innerHTML = decs.length ? '<table><tr><th>Time</th><th>Decision</th><th>Token</th><th>Score</th><th>Reason</th><th>Tx</th></tr>' +
+      decs.map(d => '<tr><td>' + new Date(d.timestamp).toLocaleString() + '</td><td><span class="pill ' + d.decision + '">' + d.decision + '</span></td><td><strong>' + esc(d.symbol) + '</strong></td><td>' + (d.score ?? '—') + (d.score !== null ? ' <span style="color:#8b949e">(' + d.momentum + '/' + d.liquidity + '/' + d.risk + ')</span>' : '') + '</td><td>' + esc(d.reason || '') + '</td><td class="mono">' + (d.txSignature ? esc(d.txSignature.slice(0, 16)) + '…' : '—') + '</td></tr>').join('') + '</table>'
+      : '<p class="empty">No decisions logged yet.</p>';
+  } catch (e) {
+    document.getElementById('status').textContent = 'failed to load state: ' + e.message;
+  }
+}
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function fmtUsd(v) { if (v === null || v === undefined) return '—'; return v >= 1000 ? '$' + Math.round(v).toLocaleString() : '$' + Number(v).toPrecision(4); }
+load();
+setInterval(load, 15000);
+</script>
+</body>
+</html>
