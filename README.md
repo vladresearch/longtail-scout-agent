@@ -9,9 +9,7 @@ Built for the **Superteam Long Tail hackathon** (AI Agents track, December
 2026). Built entirely during the hackathon window (9 December 2026); this is
 a new project, not a reskin of a template or the builder-kit recipe.
 
-> **Repo URL:** pending — the public GitHub repo will be created by the
-> project owner; this README will link it here once it exists
-> (`https://github.com/<username>/<repo>`).
+> **Repo URL:** https://github.com/vladresearch/longtail-scout-agent
 
 ## What it does
 
@@ -35,7 +33,7 @@ a new project, not a reskin of a template or the builder-kit recipe.
 Requires Node.js 20+ and npm. No paid services.
 
 ```bash
-git clone https://github.com/<username>/<repo>
+git clone https://github.com/vladresearch/longtail-scout-agent
 cd longtail-scout-agent
 npm install
 cp .env.example .env

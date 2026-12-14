@@ -30,10 +30,10 @@ npm test
 Voiceover (while tests run):
 
 > "Setup is three commands. The key goes in .env and is never committed.
-> Thirty-one tests cover the scoring math, the risk limits, and the
+> Fifty tests cover the scoring math, the risk limits, and the
 > mainnet safety gate."
 
-Point at the test summary: 31 pass, 0 fail.
+Point at the test summary: 50 pass, 0 fail.
 
 ## 0:45–1:30 — Scan: live CoinGecko discovery (terminal)
 
